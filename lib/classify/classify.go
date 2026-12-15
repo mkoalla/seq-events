@@ -1,6 +1,8 @@
 package classify
 
 import (
+	"errors"
+	"seq-events/lib/trie"
 	"sync"
 	"time"
 )
@@ -10,6 +12,11 @@ type FullBufferMethod uint8
 const (
 	DROP FullBufferMethod = iota
 	HANG
+	FLUSH
+)
+
+var (
+	ErrFullBuffer = errors.New("buffer is full")
 )
 
 type Settings struct {
@@ -34,9 +41,9 @@ var _DEFAULT_SETTINGS = ClassifierSettings{
 }
 
 type Classifier[Code comparable, State comparable] struct {
-	wg    sync.WaitGroup
-	conf  ClassifierSettings
-	accum processor[Code]
+	wg   sync.WaitGroup
+	conf ClassifierSettings
+	processor[Code, State]
 	dead  chan struct{}
 	event chan Code
 }
@@ -51,19 +58,27 @@ func NewClassifier[Code comparable, State comparable]() *Classifier[Code, State]
 	return With[Code, State](_DEFAULT_SETTINGS)
 }
 func With[Code comparable, State comparable](conf ClassifierSettings) *Classifier[Code, State] {
+	if conf.Processor.BufferSize <= 0 {
+		panic("invalid processor buffer size (<= 0)")
+	}
+	var accum chan Code
+	if conf.Accumulator.BufferSize > 0 {
+		accum = make(chan Code, conf.Accumulator.BufferSize)
+	}
+	trie := trie.New[Code, *Identity[Code, State]]()
+	//
 	c := Classifier[Code, State]{
-		wg:    sync.WaitGroup{},
 		conf:  conf,
 		dead:  make(chan struct{}),
 		event: make(chan Code, conf.Processor.BufferSize),
+		// processor
+		seq:   seq[Code, State]{trie, trie},
+		accum: accum,
 	}
 	c.startWorker()
 	return &c
 }
 
-func (c *Classifier[Code, _]) Send(code Code) {
-	c.event <- code
-}
 func (c *Classifier[_, _]) Start() {
 	<-c.Stop()
 	for range c.conf.Workers {
@@ -80,4 +95,28 @@ func (c *Classifier[_, _]) Stop() (done chan struct{}) {
 		close(done)
 	}()
 	return
+}
+
+func (c *Classifier[Code, _]) Send(code Code, override FullBufferMethod) error {
+	method := c.conf.Processor.FullBufferMethod
+	if method == HANG {
+		c.event <- code
+		return nil
+	}
+	//
+	select {
+	case c.event <- code:
+		return nil
+	default:
+		break
+	}
+	switch method {
+	case DROP:
+		break
+	case FLUSH:
+		c.flushSeq()
+		return c.Send(code, HANG)
+	}
+
+	return ErrFullBuffer
 }

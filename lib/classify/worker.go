@@ -1,15 +1,42 @@
 package classify
 
-import "sync"
+import (
+	"seq-events/lib/trie"
+	"sync"
+)
 
-type processor[Code comparable] struct {
-	mx    sync.RWMutex // workers use RLock since their writes are thread safe; processor uses Lock
-	accum []Code
-	seq   [][]Code
+type Trie[Code comparable, State comparable] = trie.Trie[Code, *Identity[Code, State]]
+type seq[Code comparable, State comparable] struct {
+	root *Trie[Code, State]
+	cur  *Trie[Code, State]
 }
 
+type processor[Code comparable, State comparable] struct {
+	mx    sync.RWMutex // workers use RLock since their writes are thread safe; processor uses Lock
+	accum chan Code
+	seq[Code, State]
+}
+
+func (c *Classifier[Code, State]) flushSeq() {
+	return // todo once processor is finalized
+}
+
+func (c *Classifier[Code, State]) accumulate(code Code) {
+
+}
 func (c *Classifier[Code, State]) processEvent(code Code) {
-	return
+	if c.accum != nil {
+		c.accumulate(code)
+		return
+	}
+	// direct method
+
+	c.mx.RLock()
+	// select {
+	// case c.seq <- []Code{code}:
+	// 	return
+
+	// }
 }
 
 func (c *Classifier[_, _]) startWorker() {
