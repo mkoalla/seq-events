@@ -219,21 +219,22 @@ loop:
 			}
 			continue loop
 		case _BATCH_ACCUMULATE:
-			c.mx.Lock()
-			if len(c.accum) == 0 {
-				c.mx.Unlock()
+			n := len(c.accum) // batch worker is the only receiver, so n stays valid
+			if n == 0 {
 				continue loop
 			}
-			ev := make([]Code, 0, len(c.accum))
-			for c := range c.accum {
-				ev = append(ev, c)
+			ev := make(trie.Set[Code], n)
+			for range n {
+				ev[<-c.accum] = struct{}{}
 			}
+
+			c.mx.Lock()
 			c.seq.cur, _ = c.seq.
 				validate().cur. // should never be nil afterwards
-				GetChild(ev)    // & ensure a badpath immediately resets
-				// todo revise type acceptance
-
-			continue loop // TODO
+				GetChord(ev)    // & ensure a badpath immediately resets
+			c.mx.Unlock()
+			c.timers.seq.Reset(c.conf.Processor.Threshold)
+			continue loop
 		}
 	}
 }
