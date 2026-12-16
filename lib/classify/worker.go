@@ -27,6 +27,7 @@ func (s *seq[C, S]) validate() *seq[C, S] {
 }
 
 type processor[Code comparable, State comparable] struct {
+	// todo use a rwmutex (whoops)
 	mx    sync.Mutex // workers use RLock since their writes are thread safe; processor uses Lock
 	accum chan Code
 	seq   seq[Code, State]
@@ -83,13 +84,8 @@ func (p *processor[Code, State]) SatisfiesAsync(id Identity[Code, State]) bool {
 
 // attempt to invoke the callback at current trie traversal
 func (p *processor[Code, State]) GetCurrentCallbackAsync() func(*TrustedProcesser[Code, State]) {
-	t := p.seq.validate().cur
-
-	if t == nil {
-		return nil // shouldn't happen
-	}
-	id, ok := t.Value()
-	if !ok {
+	id := p.getCurrentIdentityAsync()
+	if id == nil {
 		return nil
 	}
 
@@ -102,6 +98,7 @@ func (p *processor[Code, State]) GetCurrentCallback() func(*TrustedProcesser[Cod
 }
 
 // give the callback temporary access to the processor
+// batch worker calls in goroutine, so sequential order not guaranteed
 func (p *processor[Code, State]) Fire(callback func(*TrustedProcesser[Code, State])) {
 	if callback == nil {
 		return
@@ -118,6 +115,11 @@ func (p *processor[Code, State]) FlushSeq() {
 }
 func (p *processor[Code, State]) FlushAccum() {
 	p.flush.accum <- struct{}{}
+}
+
+func (p *processor[Code, State]) getCurrentIdentityAsync() *Identity[Code, State] {
+	id, _ := p.seq.validate().cur.Value()
+	return id // default is nil so fine
 }
 
 func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMethod) {
@@ -186,7 +188,7 @@ const (
 )
 
 // processes from timer
-func (c *Classifier[_, _]) startBatchWorker() {
+func (c *Classifier[Code, _]) startBatchWorker() {
 loop:
 	for {
 		var action batchAction
@@ -207,9 +209,31 @@ loop:
 		//
 		switch action {
 		case _BATCH_SEQUENCE:
-			continue // TODO
+			c.mx.Lock()
+			id := c.getCurrentIdentityAsync()
+			ok := id != nil && c.Satisfies(*id)
+			c.mx.Unlock()
+
+			if ok {
+				go c.Fire(id.Callback)
+			}
+			continue loop
 		case _BATCH_ACCUMULATE:
-			continue // TODO
+			c.mx.Lock()
+			if len(c.accum) == 0 {
+				c.mx.Unlock()
+				continue loop
+			}
+			ev := make([]Code, 0, len(c.accum))
+			for c := range c.accum {
+				ev = append(ev, c)
+			}
+			c.seq.cur, _ = c.seq.
+				validate().cur. // should never be nil afterwards
+				GetChild(ev)    // & ensure a badpath immediately resets
+				// todo revise type acceptance
+
+			continue loop // TODO
 		}
 	}
 }
