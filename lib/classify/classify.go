@@ -51,7 +51,7 @@ type Classifier[Code comparable, State comparable] struct {
 type Identity[Code comparable, State comparable] struct {
 	Activate []Code
 	OnStates []State
-	Callback func(*Classifier[Code, State])
+	Callback func(*processor[Code, State])
 }
 
 func NewClassifier[Code comparable, State comparable]() *Classifier[Code, State] {
