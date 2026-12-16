@@ -12,10 +12,16 @@ type seq[Code comparable, State comparable] struct {
 	cur  *Trie[Code, State]
 }
 
+func (s *seq[C, S]) reset() *seq[C, S] {
+	s.cur = s.root
+	return s
+}
+
 // reset the seq to root if reached a badpath
+// root should never be nil
 func (s *seq[C, S]) validate() *seq[C, S] {
 	if s.cur == nil {
-		s.cur = s.root
+		return s.reset()
 	}
 	return s
 }
@@ -27,7 +33,14 @@ type processor[Code comparable, State comparable] struct {
 
 	stateMx sync.RWMutex   // separate for states
 	states  map[State]bool // a simple state table to slightly reduce others' boilerplate
-	timer   time.Timer
+	flush   struct {
+		seq   chan struct{}
+		accum chan struct{}
+	}
+	timers struct {
+		seq   time.Timer
+		accum time.Timer
+	}
 }
 
 // enable safe use of async operations
@@ -69,32 +82,68 @@ func (p *processor[Code, State]) SatisfiesAsync(id Identity[Code, State]) bool {
 }
 
 // attempt to invoke the callback at current trie traversal
-func (p *processor[Code, State]) fire() {
-	p.mx.Lock()
-	defer p.mx.Unlock()
-	//
+func (p *processor[Code, State]) GetCurrentCallbackAsync() func(*TrustedProcesser[Code, State]) {
 	t := p.seq.validate().cur
+
 	if t == nil {
-		return // shouldn't happen
+		return nil // shouldn't happen
 	}
 	id, ok := t.Value()
 	if !ok {
-		return
+		return nil
 	}
 
-	go id.Callback(p)
+	return id.Callback
+}
+func (p *processor[Code, State]) GetCurrentCallback() func(*TrustedProcesser[Code, State]) {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+	return p.GetCurrentCallbackAsync()
 }
 
-func (p *processor[Code, State]) flushSeq() {
-	p.fire()
+// give the callback temporary access to the processor
+func (p *processor[Code, State]) Fire(callback func(*TrustedProcesser[Code, State])) {
+	if callback == nil {
+		return
+	}
+	tp := TrustedProcesser[Code, State]{processor: p}
+	tp.valid.Store(true)
+	defer tp.valid.Store(false)
+	callback(&tp)
 }
 
-// defer the batch worker to activate next
-// should make a direct function to flush async
-func (p *processor[Code, State]) flushAccum() {
-	p.timer.Stop()
+// may make these buffered in the future
+func (p *processor[Code, State]) FlushSeq() {
+	p.flush.seq <- struct{}{}
 }
-func (c *Classifier[Code, State]) accumulate(code Code) {
+func (p *processor[Code, State]) FlushAccum() {
+	p.flush.accum <- struct{}{}
+}
+
+func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMethod) {
+	method := c.conf.Processor.FullBufferMethod
+	if len(override) > 0 {
+		method = override[0]
+	}
+	if method == HANG {
+		c.event <- code
+		return
+	}
+	//
+	select {
+	case c.accum <- code:
+		return
+	default:
+		break
+	}
+	switch method {
+	case DROP:
+		break
+	case FLUSH:
+		c.FlushAccum()
+		c.accumulate(code, HANG)
+		return
+	}
 
 }
 func (c *Classifier[Code, State]) processEvent(code Code) {
@@ -102,21 +151,20 @@ func (c *Classifier[Code, State]) processEvent(code Code) {
 		c.accumulate(code)
 		return
 	}
-	// direct method
 
+	// direct method
 	c.mx.Lock()
 	c.seq.cur, _ = c.seq.
 		validate().cur. // should never be nil afterwards
 		GetChild(code)  // & ensure a badpath immediately resets
 	c.mx.Unlock()
-	// select {
-	// case c.seq <- []Code{code}:
-	// 	return
-
-	// }
+	// may make option to check if a leaf node (no children) -> fire asap
+	// for continuity, nrn
+	c.timers.seq.Reset(c.conf.Processor.Threshold)
 }
 
-func (c *Classifier[_, _]) startWorker() {
+// listens to c.event
+func (c *Classifier[_, _]) startCollectorWorker() {
 loop:
 	for {
 		select {
@@ -126,6 +174,42 @@ loop:
 			}
 		case code := <-c.event:
 			c.processEvent(code)
+		}
+	}
+}
+
+type batchAction uint8
+
+const (
+	_BATCH_SEQUENCE batchAction = iota
+	_BATCH_ACCUMULATE
+)
+
+// processes from timer
+func (c *Classifier[_, _]) startBatchWorker() {
+loop:
+	for {
+		var action batchAction
+		select {
+		case _, ok := <-c.dead:
+			if !ok {
+				break loop
+			}
+		case <-c.flush.seq:
+			action = _BATCH_SEQUENCE
+		case <-c.flush.accum:
+			action = _BATCH_ACCUMULATE
+		case <-c.timers.seq.C:
+			action = _BATCH_SEQUENCE
+		case <-c.timers.accum.C:
+			action = _BATCH_ACCUMULATE
+		}
+		//
+		switch action {
+		case _BATCH_SEQUENCE:
+			continue // TODO
+		case _BATCH_ACCUMULATE:
+			continue // TODO
 		}
 	}
 }

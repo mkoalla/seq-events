@@ -51,7 +51,7 @@ type Classifier[Code comparable, State comparable] struct {
 type Identity[Code comparable, State comparable] struct {
 	Activate []Code
 	OnStates []State
-	Callback func(*processor[Code, State])
+	Callback func(*TrustedProcesser[Code, State])
 }
 
 func NewClassifier[Code comparable, State comparable]() *Classifier[Code, State] {
@@ -75,14 +75,14 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 		seq:   seq[Code, State]{trie, trie},
 		accum: accum,
 	}
-	c.startWorker()
 	return &c
 }
 
 func (c *Classifier[_, _]) Start() {
 	<-c.Stop()
+	go c.startBatchWorker()
 	for range c.conf.Workers {
-		go c.startWorker()
+		go c.startCollectorWorker()
 	}
 }
 func (c *Classifier[_, _]) Stop() (done chan struct{}) {
@@ -97,8 +97,11 @@ func (c *Classifier[_, _]) Stop() (done chan struct{}) {
 	return
 }
 
-func (c *Classifier[Code, _]) Send(code Code, override FullBufferMethod) error {
+func (c *Classifier[Code, _]) Send(code Code, override ...FullBufferMethod) error {
 	method := c.conf.Processor.FullBufferMethod
+	if len(override) > 0 {
+		method = override[0]
+	}
 	if method == HANG {
 		c.event <- code
 		return nil
@@ -114,7 +117,7 @@ func (c *Classifier[Code, _]) Send(code Code, override FullBufferMethod) error {
 	case DROP:
 		break
 	case FLUSH:
-		c.flushSeq()
+		c.FlushSeq()
 		return c.Send(code, HANG)
 	}
 
