@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-type Trie[Code comparable, State comparable] = trie.Trie[Code, *Identity[Code, State]]
+type Trie[Code comparable, State comparable] = trie.Trie[Code, []Identity[Code, State]]
 type seq[Code comparable, State comparable] struct {
 	root *Trie[Code, State]
 	cur  *Trie[Code, State]
@@ -18,28 +18,11 @@ func (s *seq[C, S]) reset() *seq[C, S] {
 	return s
 }
 
-// step through codes in order; a code that hits a badpath is retried from root,
-// and if root has no such child either, cur is left nil until the next validate
+// step through codes in order; a badpath leaves cur nil until the next validate
 func (s *seq[C, S]) advance(codes ...C) *seq[C, S] {
 	for _, code := range codes {
-		cur := s.validate().cur
-		next, ok := cur.GetChild(code)
-		if !ok && cur != s.root {
-			next, _ = s.root.GetChild(code)
-		}
-		s.cur = next
+		s.cur, _ = s.validate().cur.GetChild(code)
 	}
-	return s
-}
-
-// step by one chord, with the same badpath handling as advance
-func (s *seq[C, S]) chord(keys trie.Set[C]) *seq[C, S] {
-	cur := s.validate().cur
-	next, ok := cur.GetChord(keys)
-	if !ok && cur != s.root {
-		next, _ = s.root.GetChord(keys)
-	}
-	s.cur = next
 	return s
 }
 
@@ -116,19 +99,21 @@ func (p *processor[Code, State]) SatisfiesAsync(id Identity[Code, State]) bool {
 	return true
 }
 
-// attempt to invoke the callback at current trie traversal
-func (p *processor[Code, State]) GetCurrentCallbackAsync() func(*TrustedProcesser[Code, State]) {
-	id := p.getCurrentIdentityAsync()
-	if id == nil {
-		return nil
+// the callbacks bound at the current trie traversal (nil callbacks skipped)
+func (p *processor[Code, State]) GetCurrentCallbacksAsync() []func(*TrustedProcesser[Code, State]) {
+	ids := p.getCurrentIdentitiesAsync()
+	cbs := make([]func(*TrustedProcesser[Code, State]), 0, len(ids))
+	for _, id := range ids {
+		if id.Callback != nil {
+			cbs = append(cbs, id.Callback)
+		}
 	}
-
-	return id.Callback
+	return cbs
 }
-func (p *processor[Code, State]) GetCurrentCallback() func(*TrustedProcesser[Code, State]) {
+func (p *processor[Code, State]) GetCurrentCallbacks() []func(*TrustedProcesser[Code, State]) {
 	p.mx.RLock()
 	defer p.mx.RUnlock()
-	return p.GetCurrentCallbackAsync()
+	return p.GetCurrentCallbacksAsync()
 }
 
 // give the callback temporary access to the processor
@@ -160,13 +145,13 @@ func (p *processor[Code, State]) FlushAccum() {
 
 // read-only (safe under RLock): a nil cur is treated as root without writing it back;
 // the next writer's validate() performs the actual reset
-func (p *processor[Code, State]) getCurrentIdentityAsync() *Identity[Code, State] {
+func (p *processor[Code, State]) getCurrentIdentitiesAsync() []Identity[Code, State] {
 	cur := p.seq.cur
 	if cur == nil {
 		cur = p.seq.root
 	}
-	id, _ := cur.Value()
-	return id // default is nil so fine
+	ids, _ := cur.Value()
+	return slices.Clone(ids) // default is nil so fine
 }
 
 func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMethod) {
@@ -265,13 +250,20 @@ loop:
 				}
 				c.pending = c.pending[:0]
 			}
-			id := c.getCurrentIdentityAsync()
+			ids := c.getCurrentIdentitiesAsync()
 			c.seq.reset()
 			c.mx.Unlock()
 
-			// checked after releasing mx to keep the lock order (no nesting)
-			if id != nil && c.Satisfies(*id) {
-				go c.Fire(id.Callback)
+			// checked after releasing mx to keep the lock order (no nesting);
+			// one stateMx hold so every identity sees the same states
+			if len(ids) > 0 {
+				c.stateMx.RLock()
+				for _, id := range ids {
+					if c.SatisfiesAsync(id) {
+						go c.Fire(id.Callback)
+					}
+				}
+				c.stateMx.RUnlock()
 			}
 			continue loop
 		case _BATCH_ACCUMULATE:
@@ -285,7 +277,9 @@ loop:
 			}
 
 			c.mx.Lock()
-			c.seq.chord(ev)
+			c.seq.cur, _ = c.seq.
+				validate().cur. // should never be nil afterwards
+				GetChord(ev)    // & ensure a badpath immediately resets
 			c.mx.Unlock()
 			c.timers.seq.Reset(c.conf.Processor.Threshold)
 			continue loop

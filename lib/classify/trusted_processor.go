@@ -42,11 +42,11 @@ func (tp *TrustedProcesser[Code, State]) SatisfiesAsync(id Identity[Code, State]
 	return tp.check().SatisfiesAsync(id)
 }
 
-func (tp *TrustedProcesser[Code, State]) GetCurrentCallback() func(*TrustedProcesser[Code, State]) {
-	return tp.check().GetCurrentCallback()
+func (tp *TrustedProcesser[Code, State]) GetCurrentCallbacks() []func(*TrustedProcesser[Code, State]) {
+	return tp.check().GetCurrentCallbacks()
 }
-func (tp *TrustedProcesser[Code, State]) GetCurrentCallbackAsync() func(*TrustedProcesser[Code, State]) {
-	return tp.check().GetCurrentCallbackAsync()
+func (tp *TrustedProcesser[Code, State]) GetCurrentCallbacksAsync() []func(*TrustedProcesser[Code, State]) {
+	return tp.check().GetCurrentCallbacksAsync()
 }
 
 func (tp *TrustedProcesser[Code, State]) Fire(callback func(*TrustedProcesser[Code, State])) {

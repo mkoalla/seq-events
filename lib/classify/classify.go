@@ -18,6 +18,8 @@ const (
 var (
 	ErrFullBuffer        = errors.New("buffer is full")
 	ErrUnsupportedMethod = errors.New("full buffer method not supported here")
+	ErrBindLimit         = errors.New("event hit MaxBindings limit")
+	ErrRunning           = errors.New("failed while classifier is running")
 )
 
 type Settings struct {
@@ -29,6 +31,7 @@ type ClassifierSettings struct {
 	Processor   Settings
 	Accumulator Settings
 	Workers     int
+	MaxBindings int // identities bound to one sequence; <= 0 is unbounded
 }
 
 var _DEFAULT_SETTINGS = ClassifierSettings{
@@ -66,10 +69,17 @@ type Identity[Code comparable, State comparable] struct {
 	Callback func(*TrustedProcesser[Code, State])
 }
 
-func NewClassifier[Code comparable, State comparable]() *Classifier[Code, State] {
-	return With[Code, State](_DEFAULT_SETTINGS)
+// a classifier with the default settings, over root[0] if given and non-nil
+func NewClassifier[Code comparable, State comparable](root ...*Trie[Code, State]) *Classifier[Code, State] {
+	var r *Trie[Code, State]
+	if len(root) > 0 {
+		r = root[0]
+	}
+	return With(r, _DEFAULT_SETTINGS)
 }
-func With[Code comparable, State comparable](conf ClassifierSettings) *Classifier[Code, State] {
+
+// a classifier over root (a new empty trie if nil) with the given settings
+func With[Code comparable, State comparable](root *Trie[Code, State], conf ClassifierSettings) *Classifier[Code, State] {
 	if conf.Processor.BufferSize <= 0 {
 		panic("invalid processor buffer size (<= 0)")
 	}
@@ -80,13 +90,15 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 	if conf.Accumulator.BufferSize > 0 {
 		accum = make(chan Code, conf.Accumulator.BufferSize)
 	}
-	trie := trie.New[Code, *Identity[Code, State]]()
+	if root == nil {
+		root = trie.New[Code, []Identity[Code, State]]()
+	}
 	//
 	c := Classifier[Code, State]{
 		conf:  conf,
 		event: make(chan timedCode[Code], conf.Processor.BufferSize),
 		// processor
-		seq:    seq[Code, State]{trie, trie},
+		seq:    seq[Code, State]{root, root},
 		accum:  accum,
 		states: make(map[State]bool),
 		flush:  flushChans{seq: make(chan struct{}, 1), accum: make(chan struct{}, 1)},
@@ -100,6 +112,25 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 	c.timers.seq.Stop()
 	c.timers.accum.Stop()
 	return &c
+}
+
+// bind id at node (a node of this classifier's trie), up to MaxBindings
+//
+// only while stopped
+func (c *Classifier[Code, State]) Bind(node *Trie[Code, State], id Identity[Code, State]) error {
+	c.life.Lock()
+	defer c.life.Unlock()
+	if c.dead != nil {
+		return ErrRunning
+	}
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	ids, _ := node.Value()
+	if limit := c.conf.MaxBindings; limit > 0 && len(ids) >= limit {
+		return ErrBindLimit
+	}
+	node.SetValue(append(ids, id))
+	return nil
 }
 
 // (re)start the workers, stopping and waiting out any previous run first
