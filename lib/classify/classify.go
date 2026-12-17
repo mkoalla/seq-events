@@ -12,11 +12,12 @@ type FullBufferMethod uint8
 const (
 	DROP FullBufferMethod = iota
 	HANG
-	FLUSH
+	FLUSH // accumulator only: flushing makes room there, but not in the event buffer
 )
 
 var (
-	ErrFullBuffer = errors.New("buffer is full")
+	ErrFullBuffer        = errors.New("buffer is full")
+	ErrUnsupportedMethod = errors.New("full buffer method not supported here")
 )
 
 type Settings struct {
@@ -41,11 +42,11 @@ var _DEFAULT_SETTINGS = ClassifierSettings{
 }
 
 type Classifier[Code comparable, State comparable] struct {
-	wg   sync.WaitGroup
 	conf ClassifierSettings
 	processor[Code, State]
-	life  sync.Mutex    // guards dead and serializes Start/Stop
-	dead  chan struct{} // closed to stop the current run; nil when not running
+	life  sync.Mutex      // guards dead and wg, and serializes Start/Stop
+	dead  chan struct{}   // closed to stop the current run; nil when not running
+	wg    *sync.WaitGroup // the latest run's workers; new per run so it's never reused
 	event chan timedCode[Code]
 }
 
@@ -71,6 +72,9 @@ func NewClassifier[Code comparable, State comparable]() *Classifier[Code, State]
 func With[Code comparable, State comparable](conf ClassifierSettings) *Classifier[Code, State] {
 	if conf.Processor.BufferSize <= 0 {
 		panic("invalid processor buffer size (<= 0)")
+	}
+	if conf.Processor.FullBufferMethod == FLUSH {
+		panic("FLUSH is not supported for the processor buffer")
 	}
 	var accum chan Code
 	if conf.Accumulator.BufferSize > 0 {
@@ -105,13 +109,15 @@ func (c *Classifier[_, _]) Start() {
 	if c.dead != nil {
 		close(c.dead)
 	}
-	c.wg.Wait()
+	if c.wg != nil {
+		c.wg.Wait()
+	}
 
-	dead := make(chan struct{})
-	c.dead = dead
-	c.wg.Go(func() { c.startBatchWorker(dead) })
+	dead, wg := make(chan struct{}), new(sync.WaitGroup)
+	c.dead, c.wg = dead, wg
+	wg.Go(func() { c.startBatchWorker(dead) })
 	for range c.conf.Workers {
-		c.wg.Go(func() { c.startCollectorWorker(dead) })
+		wg.Go(func() { c.startCollectorWorker(dead) })
 	}
 }
 
@@ -122,12 +128,15 @@ func (c *Classifier[_, _]) Stop() (done chan struct{}) {
 		close(c.dead)
 		c.dead = nil
 	}
+	wg := c.wg // waits on this run only, even if Start begins a new one
 	c.life.Unlock()
 
 	// optional wait-for-completion
 	done = make(chan struct{})
 	go func() {
-		c.wg.Wait()
+		if wg != nil {
+			wg.Wait()
+		}
 		close(done)
 	}()
 	return
@@ -139,24 +148,18 @@ func (c *Classifier[Code, _]) Send(code Code, override ...FullBufferMethod) erro
 		method = override[0]
 	}
 	ev := timedCode[Code]{code, time.Now()}
-	if method == HANG {
+	switch method {
+	case HANG:
 		c.event <- ev
 		return nil
-	}
-	//
-	select {
-	case c.event <- ev:
-		return nil
-	default:
-		break
-	}
-	switch method {
 	case DROP:
-		break
-	case FLUSH:
-		c.FlushSeq()
-		return c.Send(code, HANG)
+		select {
+		case c.event <- ev:
+			return nil
+		default:
+			return ErrFullBuffer
+		}
+	default:
+		return ErrUnsupportedMethod
 	}
-
-	return ErrFullBuffer
 }

@@ -18,11 +18,28 @@ func (s *seq[C, S]) reset() *seq[C, S] {
 	return s
 }
 
-// step through codes in order; a badpath leaves cur nil until the next validate
+// step through codes in order; a code that hits a badpath is retried from root,
+// and if root has no such child either, cur is left nil until the next validate
 func (s *seq[C, S]) advance(codes ...C) *seq[C, S] {
 	for _, code := range codes {
-		s.cur, _ = s.validate().cur.GetChild(code)
+		cur := s.validate().cur
+		next, ok := cur.GetChild(code)
+		if !ok && cur != s.root {
+			next, _ = s.root.GetChild(code)
+		}
+		s.cur = next
 	}
+	return s
+}
+
+// step by one chord, with the same badpath handling as advance
+func (s *seq[C, S]) chord(keys trie.Set[C]) *seq[C, S] {
+	cur := s.validate().cur
+	next, ok := cur.GetChord(keys)
+	if !ok && cur != s.root {
+		next, _ = s.root.GetChord(keys)
+	}
+	s.cur = next
 	return s
 }
 
@@ -268,9 +285,7 @@ loop:
 			}
 
 			c.mx.Lock()
-			c.seq.cur, _ = c.seq.
-				validate().cur. // should never be nil afterwards
-				GetChord(ev)    // & ensure a badpath immediately resets
+			c.seq.chord(ev)
 			c.mx.Unlock()
 			c.timers.seq.Reset(c.conf.Processor.Threshold)
 			continue loop
