@@ -75,7 +75,7 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 		seq:    seq[Code, State]{trie, trie},
 		accum:  accum,
 		states: make(map[State]bool),
-		flush:  flushChans{seq: make(chan struct{}), accum: make(chan struct{})},
+		flush:  flushChans{seq: make(chan struct{}, 1), accum: make(chan struct{}, 1)},
 		timers: batchTimers{
 			seq:   time.NewTimer(conf.Processor.Threshold),
 			accum: time.NewTimer(conf.Accumulator.Threshold),

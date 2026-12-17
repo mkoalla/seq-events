@@ -112,12 +112,19 @@ func (p *processor[Code, State]) Fire(callback func(*TrustedProcesser[Code, Stat
 	callback(&tp)
 }
 
-// may make these buffered in the future
+// raced passes to size one chan get dropped (which is intentional)
+// until worker actually flushes
 func (p *processor[Code, State]) FlushSeq() {
-	p.flush.seq <- struct{}{}
+	select {
+	case p.flush.seq <- struct{}{}:
+	default:
+	}
 }
 func (p *processor[Code, State]) FlushAccum() {
-	p.flush.accum <- struct{}{}
+	select {
+	case p.flush.accum <- struct{}{}:
+	default:
+	}
 }
 
 // read-only (safe under RLock): a nil cur is treated as root without writing it back;
@@ -132,7 +139,7 @@ func (p *processor[Code, State]) getCurrentIdentityAsync() *Identity[Code, State
 }
 
 func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMethod) {
-	method := c.conf.Processor.FullBufferMethod
+	method := c.conf.Accumulator.FullBufferMethod
 	if len(override) > 0 {
 		method = override[0]
 	}
