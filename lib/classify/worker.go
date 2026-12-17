@@ -2,6 +2,7 @@ package classify
 
 import (
 	"seq-events/lib/trie"
+	"slices"
 	"sync"
 	"time"
 )
@@ -17,6 +18,14 @@ func (s *seq[C, S]) reset() *seq[C, S] {
 	return s
 }
 
+// step through codes in order; a badpath leaves cur nil until the next validate
+func (s *seq[C, S]) advance(codes ...C) *seq[C, S] {
+	for _, code := range codes {
+		s.cur, _ = s.validate().cur.GetChild(code)
+	}
+	return s
+}
+
 // reset the seq to root if reached a badpath
 // root should never be nil
 func (s *seq[C, S]) validate() *seq[C, S] {
@@ -27,9 +36,11 @@ func (s *seq[C, S]) validate() *seq[C, S] {
 }
 
 type processor[Code comparable, State comparable] struct {
-	mx    sync.RWMutex // guards seq.cur: Lock to advance/reset, RLock to read
-	accum chan Code
-	seq   seq[Code, State]
+	// lock order: mx before stateMx; never take mx while holding stateMx
+	mx      sync.RWMutex // guards seq.cur and pending: Lock to modify, RLock to read
+	accum   chan Code
+	seq     seq[Code, State]
+	pending []timedCode[Code] // Workers > 1 only: codes not yet walked, in arrival order
 
 	stateMx sync.RWMutex   // separate for states
 	states  map[State]bool // a simple state table to slightly reduce others' boilerplate
@@ -47,8 +58,11 @@ type batchTimers struct {
 	accum *time.Timer
 }
 
-// enable safe use of async operations
+// run f with both locks held, so every *Async method is safe inside it
+// (states read/write, seq.cur read-only); f must not call the locking variants
 func (p *processor[Code, State]) Synchronized(f func()) {
+	p.mx.RLock()
+	defer p.mx.RUnlock()
 	p.stateMx.Lock()
 	defer p.stateMx.Unlock()
 	f()
@@ -166,17 +180,19 @@ func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMe
 	}
 
 }
-func (c *Classifier[Code, State]) processEvent(code Code) {
+func (c *Classifier[Code, State]) processEvent(ev timedCode[Code]) {
 	if c.accum != nil {
-		c.accumulate(code)
+		c.accumulate(ev.code)
 		return
 	}
 
-	// direct method
 	c.mx.Lock()
-	c.seq.cur, _ = c.seq.
-		validate().cur. // should never be nil afterwards
-		GetChild(code)  // & ensure a badpath immediately resets
+	if c.conf.Workers > 1 {
+		c.pending = append(c.pending, ev)
+	} else {
+		// safe to directly add
+		c.seq.advance(ev.code)
+	}
 	c.mx.Unlock()
 	// may make option to check if a leaf node (no children) -> fire asap
 	// for continuity, nrn
@@ -190,8 +206,8 @@ loop:
 		select {
 		case <-dead:
 			break loop
-		case code := <-c.event:
-			c.processEvent(code)
+		case ev := <-c.event:
+			c.processEvent(ev)
 		}
 	}
 }
@@ -223,12 +239,21 @@ loop:
 		//
 		switch action {
 		case _BATCH_SEQUENCE:
-			c.mx.RLock()
+			// the sequence ends here: take its match and restart from root
+			c.mx.Lock()
+			if len(c.pending) > 0 {
+				slices.SortFunc(c.pending, timedCodeCmp)
+				for _, ev := range c.pending {
+					c.seq.advance(ev.code)
+				}
+				c.pending = c.pending[:0]
+			}
 			id := c.getCurrentIdentityAsync()
-			ok := id != nil && c.Satisfies(*id)
-			c.mx.RUnlock()
+			c.seq.reset()
+			c.mx.Unlock()
 
-			if ok {
+			// checked after releasing mx to keep the lock order (no nesting)
+			if id != nil && c.Satisfies(*id) {
 				go c.Fire(id.Callback)
 			}
 			continue loop

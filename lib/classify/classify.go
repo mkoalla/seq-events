@@ -31,7 +31,7 @@ type ClassifierSettings struct {
 }
 
 var _DEFAULT_SETTINGS = ClassifierSettings{
-	Workers: 3,
+	Workers: 1, // > 1 buffers codes and sorts them by send time at each batch
 	Processor: Settings{
 		FullBufferMethod: HANG,
 		BufferSize:       1 << 8,
@@ -46,7 +46,17 @@ type Classifier[Code comparable, State comparable] struct {
 	processor[Code, State]
 	life  sync.Mutex    // guards dead and serializes Start/Stop
 	dead  chan struct{} // closed to stop the current run; nil when not running
-	event chan Code
+	event chan timedCode[Code]
+}
+
+// a code stamped when it was sent, so its order survives concurrent collectors
+type timedCode[Code comparable] struct {
+	code Code
+	at   time.Time
+}
+
+func timedCodeCmp[Code comparable](a, b timedCode[Code]) int {
+	return a.at.Compare(b.at)
 }
 
 type Identity[Code comparable, State comparable] struct {
@@ -70,7 +80,7 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 	//
 	c := Classifier[Code, State]{
 		conf:  conf,
-		event: make(chan Code, conf.Processor.BufferSize),
+		event: make(chan timedCode[Code], conf.Processor.BufferSize),
 		// processor
 		seq:    seq[Code, State]{trie, trie},
 		accum:  accum,
@@ -128,13 +138,14 @@ func (c *Classifier[Code, _]) Send(code Code, override ...FullBufferMethod) erro
 	if len(override) > 0 {
 		method = override[0]
 	}
+	ev := timedCode[Code]{code, time.Now()}
 	if method == HANG {
-		c.event <- code
+		c.event <- ev
 		return nil
 	}
 	//
 	select {
-	case c.event <- code:
+	case c.event <- ev:
 		return nil
 	default:
 		break
