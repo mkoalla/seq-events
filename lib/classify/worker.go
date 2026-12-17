@@ -137,9 +137,9 @@ func (p *processor[Code, State]) Fire(callback func(*TrustedProcesser[Code, Stat
 	if callback == nil {
 		return
 	}
-	tp := TrustedProcesser[Code, State]{processor: p}
-	tp.valid.Store(true)
-	defer tp.valid.Store(false)
+	tp := TrustedProcesser[Code, State]{p: p}
+	tp.active.Store(true)
+	defer tp.active.Store(false)
 	callback(&tp)
 }
 
