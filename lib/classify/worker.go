@@ -27,21 +27,24 @@ func (s *seq[C, S]) validate() *seq[C, S] {
 }
 
 type processor[Code comparable, State comparable] struct {
-	// todo use a rwmutex (whoops)
-	mx    sync.Mutex // workers use RLock since their writes are thread safe; processor uses Lock
+	mx    sync.RWMutex // guards seq.cur: Lock to advance/reset, RLock to read
 	accum chan Code
 	seq   seq[Code, State]
 
 	stateMx sync.RWMutex   // separate for states
 	states  map[State]bool // a simple state table to slightly reduce others' boilerplate
-	flush   struct {
-		seq   chan struct{}
-		accum chan struct{}
-	}
-	timers struct {
-		seq   time.Timer
-		accum time.Timer
-	}
+	flush   flushChans
+	timers  batchTimers
+}
+
+type flushChans struct {
+	seq   chan struct{}
+	accum chan struct{}
+}
+
+type batchTimers struct {
+	seq   *time.Timer
+	accum *time.Timer
 }
 
 // enable safe use of async operations
@@ -92,8 +95,8 @@ func (p *processor[Code, State]) GetCurrentCallbackAsync() func(*TrustedProcesse
 	return id.Callback
 }
 func (p *processor[Code, State]) GetCurrentCallback() func(*TrustedProcesser[Code, State]) {
-	p.mx.Lock()
-	defer p.mx.Unlock()
+	p.mx.RLock()
+	defer p.mx.RUnlock()
 	return p.GetCurrentCallbackAsync()
 }
 
@@ -117,8 +120,14 @@ func (p *processor[Code, State]) FlushAccum() {
 	p.flush.accum <- struct{}{}
 }
 
+// read-only (safe under RLock): a nil cur is treated as root without writing it back;
+// the next writer's validate() performs the actual reset
 func (p *processor[Code, State]) getCurrentIdentityAsync() *Identity[Code, State] {
-	id, _ := p.seq.validate().cur.Value()
+	cur := p.seq.cur
+	if cur == nil {
+		cur = p.seq.root
+	}
+	id, _ := cur.Value()
 	return id // default is nil so fine
 }
 
@@ -128,12 +137,14 @@ func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMe
 		method = override[0]
 	}
 	if method == HANG {
-		c.event <- code
+		c.accum <- code
+		c.timers.accum.Reset(c.conf.Accumulator.Threshold)
 		return
 	}
 	//
 	select {
 	case c.accum <- code:
+		c.timers.accum.Reset(c.conf.Accumulator.Threshold)
 		return
 	default:
 		break
@@ -166,14 +177,12 @@ func (c *Classifier[Code, State]) processEvent(code Code) {
 }
 
 // listens to c.event
-func (c *Classifier[_, _]) startCollectorWorker() {
+func (c *Classifier[_, _]) startCollectorWorker(dead <-chan struct{}) {
 loop:
 	for {
 		select {
-		case _, ok := <-c.dead:
-			if !ok {
-				break loop
-			}
+		case <-dead:
+			break loop
 		case code := <-c.event:
 			c.processEvent(code)
 		}
@@ -188,15 +197,13 @@ const (
 )
 
 // processes from timer
-func (c *Classifier[Code, _]) startBatchWorker() {
+func (c *Classifier[Code, _]) startBatchWorker(dead <-chan struct{}) {
 loop:
 	for {
 		var action batchAction
 		select {
-		case _, ok := <-c.dead:
-			if !ok {
-				break loop
-			}
+		case <-dead:
+			break loop
 		case <-c.flush.seq:
 			action = _BATCH_SEQUENCE
 		case <-c.flush.accum:
@@ -209,10 +216,10 @@ loop:
 		//
 		switch action {
 		case _BATCH_SEQUENCE:
-			c.mx.Lock()
+			c.mx.RLock()
 			id := c.getCurrentIdentityAsync()
 			ok := id != nil && c.Satisfies(*id)
-			c.mx.Unlock()
+			c.mx.RUnlock()
 
 			if ok {
 				go c.Fire(id.Callback)

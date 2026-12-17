@@ -44,7 +44,8 @@ type Classifier[Code comparable, State comparable] struct {
 	wg   sync.WaitGroup
 	conf ClassifierSettings
 	processor[Code, State]
-	dead  chan struct{}
+	life  sync.Mutex    // guards dead and serializes Start/Stop
+	dead  chan struct{} // closed to stop the current run; nil when not running
 	event chan Code
 }
 
@@ -69,24 +70,49 @@ func With[Code comparable, State comparable](conf ClassifierSettings) *Classifie
 	//
 	c := Classifier[Code, State]{
 		conf:  conf,
-		dead:  make(chan struct{}),
 		event: make(chan Code, conf.Processor.BufferSize),
 		// processor
-		seq:   seq[Code, State]{trie, trie},
-		accum: accum,
+		seq:    seq[Code, State]{trie, trie},
+		accum:  accum,
+		states: make(map[State]bool),
+		flush:  flushChans{seq: make(chan struct{}), accum: make(chan struct{})},
+		timers: batchTimers{
+			seq:   time.NewTimer(conf.Processor.Threshold),
+			accum: time.NewTimer(conf.Accumulator.Threshold),
+		},
 	}
+	// timers must come from NewTimer (zero value panics on Reset);
+	// stop them so they only fire once a worker Resets them
+	c.timers.seq.Stop()
+	c.timers.accum.Stop()
 	return &c
 }
 
+// (re)start the workers, stopping and waiting out any previous run first
 func (c *Classifier[_, _]) Start() {
-	<-c.Stop()
-	go c.startBatchWorker()
+	c.life.Lock()
+	defer c.life.Unlock()
+	if c.dead != nil {
+		close(c.dead)
+	}
+	c.wg.Wait()
+
+	dead := make(chan struct{})
+	c.dead = dead
+	c.wg.Go(func() { c.startBatchWorker(dead) })
 	for range c.conf.Workers {
-		go c.startCollectorWorker()
+		c.wg.Go(func() { c.startCollectorWorker(dead) })
 	}
 }
+
+// signal the workers to exit; safe to call repeatedly or before Start
 func (c *Classifier[_, _]) Stop() (done chan struct{}) {
-	close(c.dead)
+	c.life.Lock()
+	if c.dead != nil {
+		close(c.dead)
+		c.dead = nil
+	}
+	c.life.Unlock()
 
 	// optional wait-for-completion
 	done = make(chan struct{})
