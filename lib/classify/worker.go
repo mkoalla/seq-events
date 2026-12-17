@@ -40,7 +40,8 @@ type processor[Code comparable, State comparable] struct {
 	mx      sync.RWMutex // guards seq.cur and pending: Lock to modify, RLock to read
 	accum   chan Code
 	seq     seq[Code, State]
-	pending []timedCode[Code] // Workers > 1 only: codes not yet walked, in arrival order
+	pending []timedCode[Code]       // Workers > 1 only: codes not yet walked, in arrival order
+	failed  []Identity[Code, State] // fires when a sequence ends with no callbacks; edited only while stopped
 
 	stateMx sync.RWMutex   // separate for states
 	states  map[State]bool // a simple state table to slightly reduce others' boilerplate
@@ -154,6 +155,27 @@ func (p *processor[Code, State]) getCurrentIdentitiesAsync() []Identity[Code, St
 	return slices.Clone(ids) // default is nil so fine
 }
 
+// fire each identity whose states hold, all checked against the same states.
+// takes stateMx, so the caller must not hold mx (lock order)
+func (p *processor[Code, State]) fireSatisfied(ids []Identity[Code, State]) {
+	if len(ids) == 0 {
+		return
+	}
+	p.stateMx.RLock()
+	defer p.stateMx.RUnlock()
+	for _, id := range ids {
+		if p.SatisfiesAsync(id) {
+			go p.Fire(id.Callback)
+		}
+	}
+}
+
+// a sequence ended without reaching any callback. failed only changes while
+// stopped, and the batch worker only runs while started, so no lock is needed
+func (p *processor[Code, State]) fireFailed() {
+	p.fireSatisfied(p.failed)
+}
+
 func (c *Classifier[Code, State]) accumulate(code Code, override ...FullBufferMethod) {
 	method := c.conf.Accumulator.FullBufferMethod
 	if len(override) > 0 {
@@ -222,7 +244,7 @@ const (
 )
 
 // processes from timer
-func (c *Classifier[Code, _]) startBatchWorker(dead <-chan struct{}) {
+func (c *Classifier[Code, State]) startBatchWorker(dead <-chan struct{}) {
 loop:
 	for {
 		var action batchAction
@@ -250,20 +272,23 @@ loop:
 				}
 				c.pending = c.pending[:0]
 			}
-			ids := c.getCurrentIdentitiesAsync()
+			// failed: codes arrived (cur moved off root) but the last node,
+			// or a badpath (nil), has no callbacks
+			cur := c.seq.cur
+			var ids []Identity[Code, State]
+			if cur != nil {
+				ids, _ = cur.Value()
+				ids = slices.Clone(ids)
+			}
+			failed := cur != c.seq.root && !slices.ContainsFunc(ids, hasCallback)
 			c.seq.reset()
 			c.mx.Unlock()
 
-			// checked after releasing mx to keep the lock order (no nesting);
-			// one stateMx hold so every identity sees the same states
-			if len(ids) > 0 {
-				c.stateMx.RLock()
-				for _, id := range ids {
-					if c.SatisfiesAsync(id) {
-						go c.Fire(id.Callback)
-					}
-				}
-				c.stateMx.RUnlock()
+			// after releasing mx to keep the lock order (no nesting)
+			if failed {
+				c.fireFailed()
+			} else {
+				c.fireSatisfied(ids)
 			}
 			continue loop
 		case _BATCH_ACCUMULATE:

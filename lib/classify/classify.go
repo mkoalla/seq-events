@@ -20,6 +20,7 @@ var (
 	ErrUnsupportedMethod = errors.New("full buffer method not supported here")
 	ErrBindLimit         = errors.New("event hit MaxBindings limit")
 	ErrRunning           = errors.New("failed while classifier is running")
+	ErrIndex             = errors.New("binding index out of range")
 )
 
 type Settings struct {
@@ -67,6 +68,10 @@ type Identity[Code comparable, State comparable] struct {
 	Activate []Code
 	OnStates []State
 	Callback func(*TrustedProcesser[Code, State])
+}
+
+func hasCallback[Code comparable, State comparable](id Identity[Code, State]) bool {
+	return id.Callback != nil
 }
 
 // a classifier with the default settings, over root[0] if given and non-nil
@@ -118,6 +123,60 @@ func With[Code comparable, State comparable](root *Trie[Code, State], conf Class
 //
 // only while stopped
 func (c *Classifier[Code, State]) Bind(node *Trie[Code, State], id Identity[Code, State]) error {
+	return c.whileStopped(func() error {
+		ids, _ := node.Value()
+		ids, err := c.appendBinding(ids, id)
+		if err == nil {
+			node.SetValue(ids)
+		}
+		return err
+	})
+}
+
+// remove node's identities at the given indices (all of them if none given);
+// any index out of range fails with ErrIndex and changes nothing
+//
+// only while stopped
+func (c *Classifier[Code, State]) Unbind(node *Trie[Code, State], idx ...int) error {
+	return c.whileStopped(func() error {
+		ids, _ := node.Value()
+		ids, err := removeBindings(ids, idx)
+		if err == nil {
+			node.SetValue(ids)
+		}
+		return err
+	})
+}
+
+// bind id to the failed list, up to MaxBindings: it fires (states permitting)
+// once when a sequence ends on a node with no callbacks, or on a badpath
+//
+// only while stopped
+func (c *Classifier[Code, State]) BindFailed(id Identity[Code, State]) error {
+	return c.whileStopped(func() error {
+		ids, err := c.appendBinding(c.failed, id)
+		if err == nil {
+			c.failed = ids
+		}
+		return err
+	})
+}
+
+// Unbind for the failed list
+//
+// only while stopped
+func (c *Classifier[Code, State]) UnbindFailed(idx ...int) error {
+	return c.whileStopped(func() error {
+		ids, err := removeBindings(c.failed, idx)
+		if err == nil {
+			c.failed = ids
+		}
+		return err
+	})
+}
+
+// run f under mx, refusing with ErrRunning unless stopped
+func (c *Classifier[Code, State]) whileStopped(f func() error) error {
 	c.life.Lock()
 	defer c.life.Unlock()
 	if c.dead != nil {
@@ -125,12 +184,35 @@ func (c *Classifier[Code, State]) Bind(node *Trie[Code, State], id Identity[Code
 	}
 	c.mx.Lock()
 	defer c.mx.Unlock()
-	ids, _ := node.Value()
+	return f()
+}
+
+func (c *Classifier[Code, State]) appendBinding(ids []Identity[Code, State], id Identity[Code, State]) ([]Identity[Code, State], error) {
 	if limit := c.conf.MaxBindings; limit > 0 && len(ids) >= limit {
-		return ErrBindLimit
+		return nil, ErrBindLimit
 	}
-	node.SetValue(append(ids, id))
-	return nil
+	return append(ids, id), nil
+}
+
+// a new slice without the indexed entries, so a slice already handed out keeps its elements
+func removeBindings[Code comparable, State comparable](ids []Identity[Code, State], idx []int) ([]Identity[Code, State], error) {
+	if len(idx) == 0 {
+		return nil, nil
+	}
+	drop := make([]bool, len(ids))
+	for _, i := range idx {
+		if i < 0 || i >= len(ids) {
+			return nil, ErrIndex
+		}
+		drop[i] = true
+	}
+	kept := make([]Identity[Code, State], 0, len(ids))
+	for i, id := range ids {
+		if !drop[i] {
+			kept = append(kept, id)
+		}
+	}
+	return kept, nil
 }
 
 // (re)start the workers, stopping and waiting out any previous run first
