@@ -88,6 +88,9 @@ func With[Code comparable, State comparable](root *Trie[Code, State], conf Class
 	if conf.Processor.BufferSize <= 0 {
 		panic("invalid processor buffer size (<= 0)")
 	}
+	if conf.Workers <= 0 {
+		panic("invalid worker count (<= 0)")
+	}
 	if conf.Processor.FullBufferMethod == FLUSH {
 		panic("FLUSH is not supported for the processor buffer")
 	}

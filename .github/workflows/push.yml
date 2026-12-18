@@ -1,0 +1,38 @@
+name: push
+
+on:
+  push:
+    branches: ["*"]
+
+jobs:
+  lint:
+    runs-on: ubuntu-slim
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: setup
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: .
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: setup
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+
+      - name: vet
+        run: go vet ./...
+
+      - name: begin-tests
+        run: go test -race -count=1 -cpu=1,4 -shuffle=on -parallel=64 -timeout=5m ./...
